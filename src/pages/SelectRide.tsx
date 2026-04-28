@@ -1,13 +1,9 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { motion, AnimatePresence, PanInfo, useMotionValue, useSpring, useTransform } from 'framer-motion';
-import { X, Plus, Calendar, Users, User, Briefcase, ChevronDown } from 'lucide-react';
-import { MapBackground } from '../components/MapBackground';
+import { X, Plus, Calendar, Users, User, Briefcase, ChevronDown, RefreshCw } from 'lucide-react';
 import { PromoDetailsPanel } from '../components/PromoDetailsPanel';
 import { useRideContext } from '../contexts/RideContext';
-import { useRideOptions } from '../hooks/useRideOptions';
-import { RideOption } from '../services/rideService';
-import { getFleetOptions, FleetVehicle } from '../services/fleetService';
 import { apiPost } from '../config/api';
 
 // Car icons mapping - use ONLY local images, NO emojis
@@ -17,7 +13,22 @@ const RIDE_ICONS: Record<string, { image: string; color: string }> = {
   'ride_xl': { image: '/cars/xl.png', color: 'bg-blue-100' },
   'ride_women': { image: '/cars/xxl.png', color: 'bg-pink-100' },
   'aletwende': { image: '/cars/aletwende.png', color: 'bg-yellow-100' },
+  'economy': { image: '/cars/economy.png', color: 'bg-[#5B2EFF]/10' },
+  'comfort': { image: '/cars/comfort.png', color: 'bg-gray-100' },
+  'xl': { image: '/cars/xl.png', color: 'bg-blue-100' },
+  'women': { image: '/cars/xxl.png', color: 'bg-pink-100' },
 };
+
+// Backend response type
+interface BackendRideOption {
+  category: string;
+  title: string;
+  enabled: boolean;
+  eta: number;
+  price: number;
+  seats: number;
+  image: string;
+}
 
 interface SelectRideProps {
   destination: string;
@@ -32,6 +43,35 @@ type FilterTab = 'recommended' | 'faster' | 'cheaper';
 const PANEL_MIN_VH = 36;
 const PANEL_MAX_VH = 85;
 const EXPAND_THRESHOLD_VH = 55;
+
+// Skeleton Card Component - Uber/Bolt style
+const RideSkeletonCard: React.FC<{ index: number }> = ({ index }) => (
+  <motion.div
+    className="w-full p-4 rounded-2xl border-2 border-gray-200 bg-white"
+    initial={{ opacity: 0, y: 20 }}
+    animate={{ opacity: 1, y: 0 }}
+    transition={{ delay: index * 0.05 }}
+  >
+    <div className="flex items-center space-x-4">
+      {/* Car image placeholder */}
+      <div className="w-12 h-12 rounded-xl bg-gray-200 animate-pulse" />
+      
+      <div className="flex-1">
+        {/* Title line */}
+        <div className="flex items-center justify-between mb-2">
+          <div className="h-5 w-24 bg-gray-200 rounded animate-pulse" />
+          <div className="h-5 w-16 bg-gray-200 rounded animate-pulse" />
+        </div>
+        
+        {/* Subtitle line */}
+        <div className="flex items-center space-x-4">
+          <div className="h-4 w-16 bg-gray-200 rounded animate-pulse" />
+          <div className="h-4 w-12 bg-gray-200 rounded animate-pulse" />
+        </div>
+      </div>
+    </div>
+  </motion.div>
+);
 
 export const SelectRide: React.FC<SelectRideProps> = ({
   destination,
@@ -58,87 +98,83 @@ export const SelectRide: React.FC<SelectRideProps> = ({
     stops: navStops = []
   } = location.state || {};
 
-  // Call backend API on page load to preload options
-  useEffect(() => {
-    let payload: any = {
-      pickup: navPickup || pickup,
-      destination: navDestination || destination,
-      stops: navStops || stops,
-      pickupLat: pickupCoords?.lat || 0,
-      pickupLng: pickupCoords?.lng || 0,
-      dropLat: destinationCoords?.lat || 0,
-      dropLng: destinationCoords?.lng || 0
-    };
-
-    if (serviceType === 'ride') {
-      payload.serviceType = 'ride';
-    } else if (serviceType === 'package') {
-      payload.serviceType = 'courier';
-      payload.category = 'package';
-      payload.kg = extraOption || '0-5kg';
-    } else if (serviceType === 'towing') {
-      payload.serviceType = 'towing';
-      payload.vehicleType = extraOption || 'SUV';
-    } else if (serviceType === 'truck') {
-      payload.serviceType = 'delivery_truck';
-      payload.deliveryType = extraOption || 'farm produce';
-    }
-
-    // Fire API call on mount
-    apiPost('/getRideOptions', payload).catch(err => console.error('API error on load:', err));
-  }, []);
-
-  // User's GPS location state
-  const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
-
-  // Get user's GPS location on mount
-  useEffect(() => {
-    if (navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        (position) => {
-          setUserLocation({
-            lat: position.coords.latitude,
-            lng: position.coords.longitude
-          });
-        },
-        (error) => {
-          console.error('Error getting user location:', error);
-          // Default to Johannesburg coordinates
-          setUserLocation({ lat: -26.2041, lng: 28.0473 });
-        },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
-      );
-    } else {
-      // Default to Johannesburg coordinates
-      setUserLocation({ lat: -26.2041, lng: 28.0473 });
-    }
-  }, []);
+  // SINGLE SOURCE OF TRUTH - local state for ride options from backend
+  const [rideOptions, setRideOptions] = useState<BackendRideOption[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [selectedRide, setSelectedRide] = useState<BackendRideOption | null>(null);
 
   // Promo discount (30%)
   const promoDiscount = 30;
 
-  // Use the real-time ride options hook for "ride" service type
-  const { 
-    rideOptions, 
-    isLoading: isLoadingRides, 
-    error: rideError 
-  } = useRideOptions({
-    pickupLat: pickupCoords?.lat || userLocation?.lat || null,
-    pickupLng: pickupCoords?.lng || userLocation?.lng || null,
-    destinationLat: destinationCoords?.lat || null,
-    destinationLng: destinationCoords?.lng || null,
-    discountPercent: promoDiscount,
-    enabled: serviceType === 'ride'
-  });
+  // Load ride options from backend - SINGLE API CALL
+  const loadRideOptions = useCallback(async () => {
+    setIsLoading(true);
+    setError('');
 
-  // State for fleet vehicles (non-ride services)
-  const [fleetVehicles, setFleetVehicles] = useState<FleetVehicle[]>([]);
-  const [isLoadingFleet, setIsLoadingFleet] = useState(false);
+    try {
+      const payload: Record<string, unknown> = {
+        pickup: navPickup || pickup,
+        destination: navDestination || destination,
+        stops: navStops.length > 0 ? navStops : stops,
+        pickupLat: pickupCoords?.lat || 0,
+        pickupLng: pickupCoords?.lng || 0,
+        dropLat: destinationCoords?.lat || 0,
+        dropLng: destinationCoords?.lng || 0
+      };
 
-  // Selected ride option
-  const [selectedRide, setSelectedRide] = useState<RideOption | null>(null);
-  const [selectedFleetVehicle, setSelectedFleetVehicle] = useState<FleetVehicle | null>(null);
-  
+      if (serviceType === 'ride') {
+        payload.serviceType = 'ride';
+      } else if (serviceType === 'package') {
+        payload.serviceType = 'courier';
+        payload.category = 'package';
+        payload.kg = extraOption || '0-5kg';
+      } else if (serviceType === 'towing') {
+        payload.serviceType = 'towing';
+        payload.vehicleType = extraOption || 'SUV';
+      } else if (serviceType === 'truck') {
+        payload.serviceType = 'delivery_truck';
+        payload.deliveryType = extraOption || 'farm produce';
+      }
+
+      const response = await apiPost<{ data?: BackendRideOption[] }>('/getRideOptions', payload);
+      const options = response.data || response || [];
+      
+      // Handle array response directly or wrapped in data property
+      const optionsArray = Array.isArray(options) ? options : [];
+      
+      setRideOptions(optionsArray);
+      
+      // Auto-select first enabled vehicle
+      const firstEnabled = optionsArray.find((x: BackendRideOption) => x.enabled);
+      if (firstEnabled) {
+        setSelectedRide(firstEnabled);
+      }
+    } catch (err) {
+      console.error('[v0] Failed to load ride options:', err);
+      setError('Failed to load rides');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [navPickup, pickup, navDestination, destination, navStops, stops, pickupCoords, destinationCoords, serviceType, extraOption]);
+
+  // Fetch on mount - SINGLE API CALL
+  useEffect(() => {
+    let isMounted = true;
+    
+    const fetchOptions = async () => {
+      if (isMounted) {
+        await loadRideOptions();
+      }
+    };
+
+    fetchOptions();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [loadRideOptions]);
+
   const [showPromoDetails, setShowPromoDetails] = useState(false);
   const [selectedFilter, setSelectedFilter] = useState<FilterTab>('recommended');
   const [profileToggle, setProfileToggle] = useState<'personal' | 'business'>('personal');
@@ -162,37 +198,6 @@ export const SelectRide: React.FC<SelectRideProps> = ({
     return unsubscribe;
   }, [springPanelVh]);
 
-  // Select first available ride option when options load
-  useEffect(() => {
-    if (serviceType === 'ride' && rideOptions.length > 0 && !selectedRide) {
-      // Select first available option
-      const firstAvailable = rideOptions.find(opt => opt.isAvailable) || rideOptions[0];
-      setSelectedRide(firstAvailable);
-    }
-  }, [rideOptions, selectedRide, serviceType]);
-
-  // Load fleet options for logistics services
-  useEffect(() => {
-    async function loadFleet() {
-      if (serviceType !== 'ride') {
-        setIsLoadingFleet(true);
-        try {
-          const vehicles = await getFleetOptions(serviceType as any, extraOption);
-          setFleetVehicles(vehicles);
-          if (vehicles.length > 0) {
-            setSelectedFleetVehicle(vehicles[0]);
-          }
-        } catch (error) {
-          console.error('Failed to load fleet:', error);
-        } finally {
-          setIsLoadingFleet(false);
-        }
-      }
-    }
-
-    loadFleet();
-  }, [serviceType, extraOption]);
-
   const promo = {
     discount: promoDiscount,
     ridesLeft: 5,
@@ -203,7 +208,7 @@ export const SelectRide: React.FC<SelectRideProps> = ({
     rideAreas: 'Gauteng'
   };
 
-  const handleDrag = useCallback((_event: any, info: PanInfo) => {
+  const handleDrag = useCallback((_event: unknown, info: PanInfo) => {
     const windowHeight = window.innerHeight;
     const deltaVh = (-info.delta.y / windowHeight) * 100;
     const newVh = rawPanelVh.get() + deltaVh;
@@ -214,7 +219,7 @@ export const SelectRide: React.FC<SelectRideProps> = ({
     setIsDragging(true);
   }, []);
 
-  const handleDragEnd = useCallback((_event: any, info: PanInfo) => {
+  const handleDragEnd = useCallback((_event: unknown, info: PanInfo) => {
     setIsDragging(false);
     const velocity = -info.velocity.y;
 
@@ -231,21 +236,21 @@ export const SelectRide: React.FC<SelectRideProps> = ({
   }, [rawPanelVh]);
 
   // Sort ride options based on filter
-  const getSortedRideOptions = (): RideOption[] => {
+  const getSortedRideOptions = (): BackendRideOption[] => {
     let sorted = [...rideOptions];
 
     if (selectedFilter === 'faster') {
       sorted.sort((a, b) => {
         // Available rides first
-        if (a.isAvailable && !b.isAvailable) return -1;
-        if (!a.isAvailable && b.isAvailable) return 1;
-        return a.etaMinutes - b.etaMinutes;
+        if (a.enabled && !b.enabled) return -1;
+        if (!a.enabled && b.enabled) return 1;
+        return a.eta - b.eta;
       });
     } else if (selectedFilter === 'cheaper') {
       sorted.sort((a, b) => {
-        if (a.isAvailable && !b.isAvailable) return -1;
-        if (!a.isAvailable && b.isAvailable) return 1;
-        return a.estimatedPrice - b.estimatedPrice;
+        if (a.enabled && !b.enabled) return -1;
+        if (!a.enabled && b.enabled) return 1;
+        return a.price - b.price;
       });
     }
 
@@ -254,28 +259,12 @@ export const SelectRide: React.FC<SelectRideProps> = ({
 
   const sortedRideOptions = getSortedRideOptions();
 
-  // Sort fleet vehicles
-  const getSortedFleetVehicles = (): FleetVehicle[] => {
-    let sorted = [...fleetVehicles];
-
-    if (selectedFilter === 'faster') {
-      sorted.sort((a, b) => {
-        const aTime = parseInt(a.eta) || 0;
-        const bTime = parseInt(b.eta) || 0;
-        return aTime - bTime;
-      });
-    } else if (selectedFilter === 'cheaper') {
-      sorted.sort((a, b) => a.price - b.price);
-    }
-
-    return sorted;
-  };
-
-  const sortedFleetVehicles = getSortedFleetVehicles();
-
   const getAddressDisplay = () => {
-    const stopsText = stops.length > 0 ? ` +${stops.length} stop${stops.length > 1 ? 's' : ''}` : '';
-    return `${pickup} → ${destination}${stopsText}`;
+    const actualStops = navStops.length > 0 ? navStops : stops;
+    const stopsText = actualStops.length > 0 ? ` +${actualStops.length} stop${actualStops.length > 1 ? 's' : ''}` : '';
+    const actualPickup = navPickup || pickup;
+    const actualDestination = navDestination || destination;
+    return `${actualPickup} → ${actualDestination}${stopsText}`;
   };
 
   // Handle ride selection and navigation to confirm
@@ -285,48 +274,51 @@ export const SelectRide: React.FC<SelectRideProps> = ({
       return;
     }
 
-    if (serviceType === 'ride' && selectedRide) {
+    if (selectedRide && selectedRide.enabled) {
+      // Apply promo discount to price
+      const discountedPrice = Math.round(selectedRide.price * (1 - promoDiscount / 100));
+      
       // Navigate to confirm order with all ride data
       navigate('/confirm-order', {
         state: {
           orderType: 'ride',
           rideData: {
-            pricingId: selectedRide.pricingId,
-            name: selectedRide.displayName,
-            estimatedPrice: selectedRide.estimatedPrice,
-            originalPrice: selectedRide.originalPrice,
-            eta: selectedRide.eta,
-            vehicleCategory: selectedRide.vehicleCategory,
+            pricingId: selectedRide.category,
+            name: selectedRide.title,
+            estimatedPrice: discountedPrice,
+            originalPrice: selectedRide.price,
+            eta: `${Math.round(selectedRide.eta / 60)} min`,
+            vehicleCategory: selectedRide.category,
             seats: selectedRide.seats
           },
-          pickupAddress: pickup,
-          destinationAddress: destination,
-          stops,
+          pickupAddress: navPickup || pickup,
+          destinationAddress: navDestination || destination,
+          stops: navStops.length > 0 ? navStops : stops,
           pickupCoords,
           destinationCoords
-        }
-      });
-    } else if (selectedFleetVehicle) {
-      navigate('/confirm-order', {
-        state: {
-          serviceType,
-          vehicle: selectedFleetVehicle,
-          extraSelection: extraOption,
-          pickupAddress: pickup,
-          destinationAddress: destination,
-          stops
         }
       });
     }
   };
 
   // Get icon config for a ride option
-  const getRideIconConfig = (pricingId: string) => {
-    return RIDE_ICONS[pricingId] || RIDE_ICONS['ride_economy'];
+  const getRideIconConfig = (category: string) => {
+    return RIDE_ICONS[category] || RIDE_ICONS['economy'] || { image: '/cars/economy.png', color: 'bg-gray-100' };
   };
 
-  const isLoading = serviceType === 'ride' ? isLoadingRides : isLoadingFleet;
-  const hasOptions = serviceType === 'ride' ? rideOptions.length > 0 : fleetVehicles.length > 0;
+  // Format ETA from seconds to minutes
+  const formatEta = (etaSeconds: number, enabled: boolean): string => {
+    if (!enabled) return 'No drivers';
+    const minutes = Math.round(etaSeconds / 60);
+    return `${minutes} min`;
+  };
+
+  // Calculate discounted price
+  const getDiscountedPrice = (price: number): number => {
+    return Math.round(price * (1 - promoDiscount / 100));
+  };
+
+  const hasOptions = rideOptions.length > 0;
 
   return (
     <div className="fixed inset-0 bg-gray-100 overflow-hidden">
@@ -362,9 +354,11 @@ export const SelectRide: React.FC<SelectRideProps> = ({
           animate={{ scale: 1 }}
           transition={{ delay: 0.3, type: 'spring' }}
         >
-          {selectedRide?.isAvailable 
-            ? `Arrive in ~${selectedRide.etaMinutes + 15} min`
-            : 'Searching for drivers...'}
+          {isLoading 
+            ? 'Finding drivers...'
+            : selectedRide?.enabled 
+              ? `Arrive in ~${Math.round(selectedRide.eta / 60) + 15} min`
+              : 'Searching for drivers...'}
         </motion.div>
       </div>
 
@@ -386,8 +380,8 @@ export const SelectRide: React.FC<SelectRideProps> = ({
             onClick={() => navigate('/your-route', {
               state: {
                 highlightDestination: true,
-                prefilledDestination: destination,
-                prefilledPickup: pickup
+                prefilledDestination: navDestination || destination,
+                prefilledPickup: navPickup || pickup
               }
             })}
             className="flex-1 text-left min-w-0"
@@ -405,8 +399,8 @@ export const SelectRide: React.FC<SelectRideProps> = ({
             onClick={() => navigate('/your-route', {
               state: {
                 highlightAddStop: true,
-                prefilledDestination: destination,
-                prefilledPickup: pickup
+                prefilledDestination: navDestination || destination,
+                prefilledPickup: navPickup || pickup
               }
             })}
             className="flex-shrink-0 w-8 h-8 flex items-center justify-center hover:bg-gray-100 rounded-full transition-colors"
@@ -526,121 +520,101 @@ export const SelectRide: React.FC<SelectRideProps> = ({
             touchAction: isDragging ? 'none' : 'pan-y'
           }}
         >
+          {/* SKELETON LOADING - Uber/Bolt style animated placeholders */}
           {isLoading ? (
-            <div className="flex items-center justify-center py-8">
-              <div className="text-center">
-                <div className="w-8 h-8 border-2 border-[#5B2EFF] border-t-transparent rounded-full animate-spin mx-auto mb-2"></div>
-                <p className="text-gray-600 text-sm">Loading ride options...</p>
-              </div>
+            <div className="space-y-3 mb-6">
+              {[0, 1, 2, 3, 4].map((index) => (
+                <RideSkeletonCard key={index} index={index} />
+              ))}
             </div>
-          ) : rideError ? (
-            <div className="flex items-center justify-center py-8">
-              <p className="text-red-600">{rideError}</p>
+          ) : error ? (
+            /* ERROR STATE */
+            <div className="flex flex-col items-center justify-center py-8">
+              <p className="text-red-600 mb-4">{error}</p>
+              <motion.button
+                onClick={loadRideOptions}
+                className="flex items-center gap-2 px-4 py-2 bg-[#5B2EFF] text-white rounded-full font-medium"
+                whileTap={{ scale: 0.95 }}
+              >
+                <RefreshCw size={16} />
+                Retry
+              </motion.button>
             </div>
           ) : !hasOptions ? (
-            <div className="flex items-center justify-center py-8">
-              <p className="text-gray-600">No vehicles available</p>
-            </div>
-          ) : serviceType === 'ride' ? (
-            // Render ride options from Firestore
-            <div className="space-y-3 mb-6">
-              {sortedRideOptions.map((option, index) => (
-                <motion.button
-                  key={option.id}
-                  onClick={() => option.isAvailable && setSelectedRide(option)}
-                  disabled={!option.isAvailable}
-                  className={`w-full p-4 rounded-2xl border-2 transition-all ${
-                    !option.isAvailable 
-                      ? 'border-gray-200 bg-gray-50 opacity-60 cursor-not-allowed'
-                      : selectedRide?.id === option.id
-                        ? 'border-[#5B2EFF] bg-[#5B2EFF]/10'
-                        : 'border-gray-200 bg-white hover:border-gray-300'
-                  }`}
-                  initial={{ opacity: 0, y: 20 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: index * 0.05 }}
-                  whileTap={{ scale: option.isAvailable ? 0.98 : 1 }}
-                >
-                  <div className="flex items-center space-x-4">
-                    <div className={`w-12 h-12 flex items-center justify-center rounded-xl ${getRideIconConfig(option.pricingId).color}`}>
-                      <img 
-                        src={getRideIconConfig(option.pricingId).image} 
-                        alt={option.displayName}
-                        className="w-10 h-10 object-contain"
-                      />
-                    </div>
-                    <div className="flex-1 text-left">
-                      <div className="flex items-center justify-between">
-                        <h3 className="font-bold text-gray-900">{option.displayName}</h3>
-                        <div className="text-right">
-                          <p className="font-bold text-gray-900">R {option.estimatedPrice}</p>
-                          {option.originalPrice !== option.estimatedPrice && (
-                            <p className="text-sm text-gray-500 line-through">R {option.originalPrice}</p>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center space-x-4 mt-1">
-                        <span className={`text-sm ${option.isAvailable ? 'text-gray-600' : 'text-orange-600'}`}>
-                          {option.eta}
-                        </span>
-                        <div className="flex items-center space-x-1">
-                          <Users size={14} className="text-gray-500" />
-                          <span className="text-sm text-gray-600">{option.seats}</span>
-                        </div>
-                      </div>
-                      {!option.isAvailable && (
-                        <span className="inline-block mt-2 px-2 py-1 rounded-full text-xs font-bold bg-orange-100 text-orange-800">
-                          NO DRIVERS
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </motion.button>
-              ))}
+            /* EMPTY STATE */
+            <div className="flex flex-col items-center justify-center py-8">
+              <p className="text-gray-600 text-center mb-2">No vehicles available nearby</p>
+              <p className="text-gray-400 text-sm text-center mb-4">Try again in a moment</p>
+              <motion.button
+                onClick={loadRideOptions}
+                className="flex items-center gap-2 px-4 py-2 bg-[#5B2EFF] text-white rounded-full font-medium"
+                whileTap={{ scale: 0.95 }}
+              >
+                <RefreshCw size={16} />
+                Refresh
+              </motion.button>
             </div>
           ) : (
-            // Render fleet vehicles for other services
+            /* SUCCESS STATE - Render backend response directly */
             <div className="space-y-3 mb-6">
-              {sortedFleetVehicles.map((vehicle, index) => (
-                <motion.button
-                  key={vehicle.id}
-                  onClick={() => setSelectedFleetVehicle(vehicle)}
-                  className={`w-full p-4 rounded-2xl border-2 transition-all ${
-                    selectedFleetVehicle?.id === vehicle.id
-                      ? 'border-[#5B2EFF] bg-[#5B2EFF]/10'
-                      : 'border-gray-200 bg-white hover:border-gray-300'
-                  }`}
-                  initial={{ opacity: 0, y: 20 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: index * 0.05 }}
-                  whileTap={{ scale: 0.98 }}
-                >
-                  <div className="flex items-center space-x-4">
-                    <div className="text-2xl">{vehicle.icon}</div>
-                    <div className="flex-1 text-left">
-                      <div className="flex items-center justify-between">
-                        <h3 className="font-bold text-gray-900">{vehicle.name}</h3>
-                        <div className="text-right">
-                          <p className="font-bold text-gray-900">R {vehicle.price}</p>
-                        </div>
+              {sortedRideOptions.map((option, index) => {
+                const discountedPrice = getDiscountedPrice(option.price);
+                const iconConfig = getRideIconConfig(option.category);
+                
+                return (
+                  <motion.button
+                    key={option.category}
+                    onClick={() => option.enabled && setSelectedRide(option)}
+                    disabled={!option.enabled}
+                    className={`w-full p-4 rounded-2xl border-2 transition-all ${
+                      !option.enabled 
+                        ? 'border-gray-200 bg-gray-50 opacity-60 cursor-not-allowed'
+                        : selectedRide?.category === option.category
+                          ? 'border-[#5B2EFF] bg-[#5B2EFF]/10'
+                          : 'border-gray-200 bg-white hover:border-gray-300'
+                    }`}
+                    initial={{ opacity: 0, y: 20 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ delay: index * 0.05 }}
+                    whileTap={{ scale: option.enabled ? 0.98 : 1 }}
+                  >
+                    <div className="flex items-center space-x-4">
+                      <div className={`w-12 h-12 flex items-center justify-center rounded-xl ${iconConfig.color}`}>
+                        <img 
+                          src={iconConfig.image} 
+                          alt={option.title}
+                          className="w-10 h-10 object-contain"
+                        />
                       </div>
-                      <div className="flex items-center space-x-4 mt-1">
-                        <span className="text-sm text-gray-600">{vehicle.eta}</span>
-                        {typeof vehicle.capacity === 'number' && (
+                      <div className="flex-1 text-left">
+                        <div className="flex items-center justify-between">
+                          <h3 className="font-bold text-gray-900">{option.title}</h3>
+                          <div className="text-right">
+                            <p className="font-bold text-gray-900">R {discountedPrice}</p>
+                            {discountedPrice !== option.price && (
+                              <p className="text-sm text-gray-500 line-through">R {option.price}</p>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center space-x-4 mt-1">
+                          <span className={`text-sm ${option.enabled ? 'text-gray-600' : 'text-orange-600'}`}>
+                            {formatEta(option.eta, option.enabled)}
+                          </span>
                           <div className="flex items-center space-x-1">
                             <Users size={14} className="text-gray-500" />
-                            <span className="text-sm text-gray-600">{vehicle.capacity}</span>
+                            <span className="text-sm text-gray-600">{option.seats}</span>
                           </div>
+                        </div>
+                        {!option.enabled && (
+                          <span className="inline-block mt-2 px-2 py-1 rounded-full text-xs font-bold bg-orange-100 text-orange-800">
+                            NO DRIVERS
+                          </span>
                         )}
-                        {typeof vehicle.capacity === 'string' && (
-                          <span className="text-sm text-gray-600">{vehicle.capacity}</span>
-                        )}
-                        <span className="text-sm text-gray-600">{vehicle.description}</span>
                       </div>
                     </div>
-                  </div>
-                </motion.button>
-              ))}
+                  </motion.button>
+                );
+              })}
             </div>
           )}
         </div>
@@ -692,21 +666,21 @@ export const SelectRide: React.FC<SelectRideProps> = ({
 
           <motion.button
             onClick={handleSelectRide}
-            disabled={isRideActive || (serviceType === 'ride' ? !selectedRide?.isAvailable : !selectedFleetVehicle)}
+            disabled={isRideActive || !selectedRide?.enabled || isLoading}
             className={`w-full py-3 rounded-2xl font-bold text-base transition-colors shadow-lg ${
-              isRideActive || (serviceType === 'ride' ? !selectedRide?.isAvailable : !selectedFleetVehicle)
+              isRideActive || !selectedRide?.enabled || isLoading
                 ? 'bg-gray-400 text-gray-200 cursor-not-allowed'
                 : 'bg-[#5B2EFF] text-white hover:bg-[#4A25D9]'
             }`}
-            whileTap={{ scale: (isRideActive || !selectedRide?.isAvailable) ? 1 : 0.98 }}
+            whileTap={{ scale: (isRideActive || !selectedRide?.enabled || isLoading) ? 1 : 0.98 }}
           >
             {isRideActive 
               ? 'Ride Active' 
-              : serviceType === 'ride'
-                ? selectedRide?.isAvailable 
-                  ? `Select ${selectedRide?.displayName}`
+              : isLoading
+                ? 'Loading...'
+                : selectedRide?.enabled 
+                  ? `Select ${selectedRide.title}`
                   : 'No drivers available'
-                : `Select ${selectedFleetVehicle?.name || ''}`
             }
           </motion.button>
           {isRideActive && (

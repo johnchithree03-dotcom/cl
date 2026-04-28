@@ -6,7 +6,6 @@ import { MapBackground } from '../components/MapBackground';
 import { ScrollableSection } from '../components/ScrollableSection';
 import { useGeolocation } from '../hooks/useGeolocation';
 import { getAddressSuggestions } from '../data/addressSuggestions';
-import { apiPost } from '../config/api';
 
 interface YourRouteProps {
   onRouteComplete?: (pickup: string, destination: string, stops: string[]) => void;
@@ -157,18 +156,7 @@ export const YourRoute: React.FC<YourRouteProps> = ({ onRouteComplete }) => {
       }
     } else if (checkFieldsFilled() && serviceType === 'ride') {
       // All fields complete for ride - IMMEDIATELY navigate
-      // Fire API call during transition (don't await - let it run in background)
-      apiPost('/getRideOptions', {
-        serviceType: 'ride',
-        pickup: newPickup,
-        destination: newDestination,
-        stops: newStops,
-        pickupLat: 0,
-        pickupLng: 0,
-        dropLat: 0,
-        dropLng: 0
-      }).catch(err => console.error('API error:', err));
-
+      // SelectRide page will handle the API call as the single source of truth
       onRouteComplete?.(newPickup, newDestination, newStops);
       navigate('/select-ride', {
         state: {
@@ -273,9 +261,7 @@ export const YourRoute: React.FC<YourRouteProps> = ({ onRouteComplete }) => {
       };
     }
 
-    // Fire API call during transition (don't await - let it run in background)
-    apiPost('/getRideOptions', payload).catch(err => console.error('API error:', err));
-
+    // SelectRide page will handle the API call as the single source of truth
     onRouteComplete?.(pickup, destination, stops);
     navigate('/select-ride', {
       state: {
